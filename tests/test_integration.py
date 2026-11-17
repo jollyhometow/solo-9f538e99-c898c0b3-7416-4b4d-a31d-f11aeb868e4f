@@ -183,10 +183,15 @@ def test_worker_kill_and_resume_is_numerically_exact(cluster, tmp_path):
     st = _wait_status(base, lambda d: d["status"] == "paused")
     assert st["confirmed_round"] == confirmed_at_kill  # nothing half-counted
 
-    # The killed worker's durable state never exceeds the confirmed round by
+    # The killed worker's durable bundle never exceeds the confirmed round by
     # more than one (a commit may have landed just before the kill).
-    state1 = json.loads((cluster["paths"]["w1"] / "state.json").read_text())
+    state1 = json.loads((cluster["paths"]["w1"] / "task.json").read_text())
     assert state1["round"] <= confirmed_at_kill + 1
+    # The single atomic bundle keeps task id, shard, parameters and round in
+    # one self-consistent unit (no half-written pairing can exist).
+    assert state1["task_id"] == st["task_id"]
+    assert len(state1["rows"]) >= 1
+    assert len(state1["w"]) == 3 and len(state1["v"]) == 3
 
     # Restart the worker process (fresh generation-neutral process).
     cluster["w1"].start()
@@ -416,4 +421,205 @@ def test_delay_endpoint_survives_and_rounds_still_exact(cluster, tmp_path):
     st = _wait_status(base, lambda d: d["status"] == "completed", timeout=60)
     ref = httpx.get(base + "/api/reference", timeout=10).json()
     for k, point in enumerate(st["loss_history"]):
+        assert point["loss"] == ref["loss"][k]
+
+
+# ----------------------------------------------------------------- recovery
+def test_group_build_interrupted_finishes_without_csv_reupload(cluster, tmp_path):
+    """Fault chain #1: a worker dies while shards are being installed.
+
+    The coordinator must keep the durable upload, expose a retryable state,
+    and finish group building from the persisted job alone (no CSV re-send).
+    """
+    base = cluster["coord"]
+    csv_path = _dataset_csv(tmp_path)
+    # Kill worker1 before the upload so its /load call fails.
+    cluster["w1"].hard_kill()
+    with open(csv_path, "rb") as f:
+        r = httpx.post(base + "/api/job?rounds=8",
+                       files={"file": ("data.csv", f, "text/csv")},
+                       timeout=15)
+    assert r.status_code == 202
+    st = r.json()
+    assert st["status"] == "grouping"  # retryable, not a stuck 5xx
+    # Coordinator-side durable upload is fully preserved.
+    st = httpx.get(base + "/api/status", timeout=5).json()
+    assert st["confirmed_round"] == 0 and st["total_rounds"] == 8
+    assert st["shard_ready"]["worker2"] is True
+    assert st["shard_ready"]["worker1"] is False
+
+    # Bring the worker back and retry group building WITHOUT re-uploading.
+    cluster["w1"].start()
+    r = httpx.post(base + "/api/retry-load", timeout=15)
+    assert r.status_code == 200
+    st = _wait_status(base, lambda d: d["both_shards_ready"] is True)
+    assert st["status"] == "idle"
+
+    # Training then runs and matches the uninterrupted reference exactly.
+    httpx.post(base + "/api/start", timeout=10).raise_for_status()
+    st = _wait_status(base, lambda d: d["status"] == "completed")
+    ref = httpx.get(base + "/api/reference", timeout=10).json()
+    for k, point in enumerate(st["loss_history"]):
+        assert point["loss"] == ref["loss"][k]
+    assert [p["round"] for p in st["loss_history"]] == list(range(9))
+
+    # The restarted worker holds one self-consistent atomic bundle.
+    bundle = json.loads(
+        (cluster["paths"]["w1"] / "task.json").read_text())
+    assert bundle["task_id"] == st["task_id"]
+    assert len(bundle["rows"]) == 20  # ceil(40/2)
+    assert not list((cluster["paths"]["w1"]).glob(".tmp-*"))
+
+
+def test_prepare_interrupted_is_retryable_and_old_prepare_fenced(cluster,
+                                                                 tmp_path):
+    """Fault chain #2: a worker is lost while /prepare is in flight.
+
+    The page must not stay stuck on 'preparing'; resume must re-align both
+    sides to the same generation/confirmed round, and the stale prepare
+    request must be rejected (409) instead of overwriting the new generation.
+    """
+    base = cluster["coord"]
+    # Slow the round machine so the pause reliably lands at a clean boundary.
+    httpx.post(base + "/api/workers/delay", json={"seconds": 0.3}, timeout=5)
+    _create_and_start(base, _dataset_csv(tmp_path), rounds=30)
+    st = _wait_status(base, lambda d: d["confirmed_round"] >= 3)
+    confirmed = st["confirmed_round"]
+    task_id = st["task_id"]
+    # Pause at a clean boundary.
+    deadline = time.time() + 15
+    while time.time() < deadline:
+        r = httpx.post(base + "/api/pause", timeout=5)
+        if r.status_code == 200:
+            break
+        time.sleep(0.3)
+    st = _wait_status(base, lambda d: d["status"] == "paused")
+    assert st["confirmed_round"] >= confirmed
+    confirmed = st["confirmed_round"]
+    # Make every prepare slow so the kill lands while prepare is in flight.
+    httpx.post(base + "/api/workers/delay", json={"seconds": 1.0}, timeout=5)
+
+    # Resume opens gen G+1 and starts preparing; kill worker1 during prepare.
+    r = httpx.post(base + "/api/resume", timeout=15)
+    # Either the 202 (prepare failed cleanly) or the process died after ack.
+    assert r.status_code in (200, 202)
+    cluster["w1"].hard_kill()
+    st = _wait_status(base, lambda d: d["status"] in (
+        "paused", "running"), timeout=20)
+    if st["status"] == "running":
+        st = _wait_status(base, lambda d: d["status"] == "paused")
+    assert st["confirmed_round"] == confirmed  # no half-counted round
+    assert st["status"] == "paused"  # never stuck on 'preparing'
+    interrupted_gen = st["gen"]
+
+    # Restart worker1 and recover: a strictly newer generation is installed.
+    httpx.post(base + "/api/workers/delay", json={"seconds": 0}, timeout=5)
+    cluster["w1"].start()
+    r = httpx.post(base + "/api/resume", timeout=20)
+    assert r.status_code == 200
+    st = _wait_status(base,
+                      lambda d: d["gen"] > interrupted_gen
+                      and d["status"] == "running")
+    new_gen = st["gen"]
+
+    # The stale (older generation) prepare must be refused with 409 and must
+    # not mutate the worker's active generation.
+    w1_port = cluster["w1"].port
+    r = httpx.post(f"http://127.0.0.1:{w1_port}/prepare",
+                   json={"task_id": task_id, "gen": interrupted_gen,
+                         "round": confirmed,
+                         "w": [0.0, 0.0, 0.0], "v": [0.0, 0.0, 0.0]},
+                   timeout=5)
+    assert r.status_code == 409
+    h = httpx.get(f"http://127.0.0.1:{w1_port}/health", timeout=5).json()
+    assert h["gen"] == new_gen  # old prepare did not roll the worker back
+
+    final = _wait_status(base, lambda d: d["status"] == "completed")
+    ref = httpx.get(base + "/api/reference", timeout=10).json()
+    for k, point in enumerate(final["loss_history"]):
+        assert point["loss"] == ref["loss"][k]
+    assert [p["round"] for p in final["loss_history"]] == list(range(31))
+
+
+def test_worker_rejects_corrupt_bundle_and_recovers_on_reload(cluster, tmp_path):
+    """A half-written/corrupt durable bundle must never feed a gradient."""
+    base = cluster["coord"]
+    httpx.post(base + "/api/workers/delay", json={"seconds": 0.2}, timeout=5)
+    _create_and_start(base, _dataset_csv(tmp_path), rounds=20)
+    _wait_status(base, lambda d: d["confirmed_round"] >= 3)
+    w1_dir = cluster["paths"]["w1"]
+    port = cluster["w1"].port
+
+    # Kill the worker (the group pauses), then simulate a torn write of its
+    # bundle while the process is dead, and only then restart it.
+    cluster["w1"].hard_kill()
+    _wait_status(base, lambda d: d["status"] == "paused")
+    bundle = w1_dir / "task.json"
+    bundle.write_text('{"task_id": "x", "round":', encoding="utf-8")
+    cluster["w1"].start()
+    h = httpx.get(f"http://127.0.0.1:{port}/health", timeout=5).json()
+    assert h["alive"] is True and h["bundle_valid"] is False
+    st = httpx.get(base + "/api/status", timeout=5).json()
+    assert st["shard_ready"]["worker1"] is False
+
+    # Gradient traffic against the invalid bundle is refused, not computed.
+    r = httpx.post(f"http://127.0.0.1:{port}/gradient",
+                   json={"task_id": st["task_id"], "gen": 1, "round": 1},
+                   timeout=5)
+    assert r.status_code == 410
+
+    # Retry group building reinstalls a valid bundle; resume then finishes and
+    # still matches the reference trajectory bit-for-bit.
+    r = httpx.post(base + "/api/retry-load", timeout=15)
+    assert r.status_code == 200
+    _wait_status(base, lambda d: d["both_shards_ready"] is True)
+    httpx.post(base + "/api/resume", timeout=15).raise_for_status()
+    final = _wait_status(base, lambda d: d["status"] == "completed")
+    ref = httpx.get(base + "/api/reference", timeout=10).json()
+    for k, point in enumerate(final["loss_history"]):
+        assert point["loss"] == ref["loss"][k]
+
+
+def test_start_refused_while_grouping_and_worker_holds_previous_round(cluster,
+                                                                      tmp_path):
+    """New shard must never be paired with an old task's parameters.
+
+    Kill worker1, upload a brand-new task (after reset): worker1 still holds
+    the previous task's bundle on disk. Training is blocked until the retry
+    installs the new task, and the worker must answer /load for the new task
+    with round reset to zero (old parameters discarded atomically).
+    """
+    base = cluster["coord"]
+    _create_and_start(base, _dataset_csv(tmp_path), rounds=5)
+    _wait_status(base, lambda d: d["status"] == "completed")
+    old_bundle = json.loads(
+        (cluster["paths"]["w1"] / "task.json").read_text())
+    assert old_bundle["round"] == 5
+
+    cluster["w1"].hard_kill()
+    httpx.post(base + "/api/reset", timeout=5).raise_for_status()
+    with open(_dataset_csv(tmp_path, n=30), "rb") as f:
+        r = httpx.post(base + "/api/job?rounds=4",
+                       files={"file": ("data2.csv", f, "text/csv")},
+                       timeout=15)
+    assert r.status_code == 202 and r.json()["status"] == "grouping"
+    # Starting before both shards exist is a 409.
+    r = httpx.post(base + "/api/start", timeout=5)
+    assert r.status_code == 409
+
+    cluster["w1"].start()
+    httpx.post(base + "/api/retry-load", timeout=15).raise_for_status()
+    st = _wait_status(base, lambda d: d["both_shards_ready"] is True)
+    new_bundle = json.loads(
+        (cluster["paths"]["w1"] / "task.json").read_text())
+    # Identity changed and old params/round were discarded as one atomic unit.
+    assert new_bundle["task_id"] != old_bundle["task_id"]
+    assert new_bundle["task_id"] == st["task_id"]
+    assert new_bundle["round"] == 0 and new_bundle["gen"] is None
+    assert new_bundle["w"] == [0.0, 0.0, 0.0]
+
+    httpx.post(base + "/api/start", timeout=10).raise_for_status()
+    final = _wait_status(base, lambda d: d["status"] == "completed")
+    ref = httpx.get(base + "/api/reference", timeout=10).json()
+    for k, point in enumerate(final["loss_history"]):
         assert point["loss"] == ref["loss"][k]

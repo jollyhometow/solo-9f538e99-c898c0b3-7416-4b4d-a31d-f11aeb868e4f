@@ -37,7 +37,7 @@
   .pill { display:inline-block; padding:2px 10px; border-radius:999px;
           font-size:12px; font-weight:600; }
   .pill.running { background:#1d3a5f; color:#9cc2ff; }
-  .pill.paused,.pill.preparing { background:#4a3a12; color:var(--warn); }
+  .pill.paused,.pill.preparing,.pill.grouping { background:#4a3a12; color:var(--warn); }
   .pill.completed { background:#13402d; color:var(--ok); }
   .pill.idle { background:#2a3550; color:var(--muted); }
   .dot { display:inline-block; width:9px; height:9px; border-radius:50%;
@@ -91,11 +91,13 @@
       <div class="row">
         <button id="btnStart">开始</button>
         <button class="warn" id="btnResume">故障后恢复（Resume）</button>
+        <button class="warn" id="btnRetryLoad">重试建组（无需重传 CSV）</button>
         <button class="ghost" id="btnPause">暂停</button>
         <button class="ghost" id="btnWeights">下载已确认权重</button>
       </div>
       <div class="hint">任一进程退出，整组自动暂停；恢复会开启新一代（generation），
-        两侧回滚到最后已确认轮后重做未确认轮，绝不跳轮、不重复应用。</div>
+        两侧回滚到最后已确认轮后重做未确认轮，绝不跳轮、不重复应用。建组/准备中断后
+        状态变为可重试（grouping/paused/preparing），点对应按钮即可，CSV 已持久化无需重传。</div>
     </div>
 
     <div class="card" style="margin-top:18px">
@@ -123,6 +125,7 @@
         <div class="k">已确认轮次</div><div id="confirmed">—</div>
         <div class="k">最新损失（全数据 BCE）</div><div id="loss">—</div>
         <div class="k">进行中轮次</div><div id="running">—</div>
+        <div class="k">分片就绪</div><div id="shardReady">—</div>
         <div class="k">最近事件</div><div id="event">—</div>
         <div class="k">错误</div><div class="err" id="err" style="margin:0"></div>
       </div>
@@ -201,6 +204,10 @@ function workerBox(slot, h) {
        <div class="k">持有任务</div><div>${(h.task_id||"—").slice(0,8)||"—"}</div>
        <div class="k">当前 generation</div><div>${h.gen??"—"}</div>
        <div class="k">已持久化轮次</div><div>${h.round}</div>
+       <div class="k">分片行数</div><div>${h.shard_size ?? 0}</div>
+       <div class="k">成套状态有效</div><div>${
+         h.bundle_valid ? '<span style="color:var(--ok)">是</span>'
+                        : '<span style="color:var(--bad)">否（半写/损坏，不参与计算）</span>'}</div>
        <div class="k">注入延迟</div><div>${h.delay_seconds}s</div>
        <div class="k">进程存活时长</div><div>${h.uptime}s</div>`
     : `<div class="k">状态</div><div class="err" style="margin:0">${
@@ -245,6 +252,10 @@ function render(d) {
   const last = (d.loss_history||[]).slice(-1)[0];
   $("loss").textContent = last ? fmt(last.loss) : "—";
   $("running").textContent = d.running_round ?? "—";
+  const sr = d.shard_ready || {};
+  $("shardReady").innerHTML =
+    `worker1:${sr.worker1 ? "✅" : "❌"} worker2:${sr.worker2 ? "✅" : "❌"}`
+    + (d.both_shards_ready ? "（两侧成套有效）" : "（未成套，训练被阻止）");
   $("event").textContent = d.last_event ?? "—";
   $("err").textContent = d.last_error ?? "";
   workerBox("w1", d.workers && d.workers.worker1);
@@ -260,7 +271,11 @@ function render(d) {
     lastEvent = d.last_event;
   }
   const busy = st === "running" || st === "preparing";
-  ["btnStart","btnResume"].forEach(b=>$(b).disabled = busy);
+  // Every non-running state is a safe, retryable state; grouping requires the
+  // dedicated retry (start is refused server-side until both shards exist).
+  $("btnStart").disabled = busy || st === "grouping";
+  $("btnResume").disabled = busy;
+  $("btnRetryLoad").disabled = busy;
 }
 
 function pushLog(line) {
@@ -279,7 +294,11 @@ $("btnStart").onclick = async()=>{ try{ await post("/api/start"); }
   catch(e){ pushLog("启动失败: "+e.message); } poll(); };
 $("btnResume").onclick = async()=>{ try{ await post("/api/resume");
   pushLog("已请求恢复：新 generation，回滚到最后确认轮后继续"); }
-  catch(e){ pushLog("恢复失败: "+e.message); } poll(); };
+  catch(e){ pushLog("恢复失败（可重试）: "+e.message); } poll(); };
+$("btnRetryLoad").onclick = async()=>{
+  try{ const d = await post("/api/retry-load");
+    pushLog("重试建组完成：" + (d.last_event||"")); }
+  catch(e){ pushLog("重试建组失败（可再次重试）: "+e.message); } poll(); };
 $("btnPause").onclick = async()=>{ try{ await post("/api/pause"); }
   catch(e){ pushLog("暂停失败: "+e.message); } poll(); };
 $("btnReset").onclick = async()=>{

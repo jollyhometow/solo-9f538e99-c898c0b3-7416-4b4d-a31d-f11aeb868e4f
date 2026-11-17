@@ -34,12 +34,35 @@ docker compose up --build
 
 1. 选择 CSV、填写轮数 → **上传并建组**（自动做确定性互斥分片并下发）。
 2. **开始**：打开一个训练代（generation），两侧对齐到已确认轮后逐轮训练。
-3. 页面显示：已确认轮次、最新全数据损失、损失曲线、两个进程的 PID/代/持久化轮次。
+3. 页面显示：已确认轮次、最新全数据损失、损失曲线、两个进程的 PID/代/持久化轮次、
+   分片成套状态（`bundle_valid`）与分片就绪表。
 4. 故障注入：
    * **人工延迟**：对每个进程的 `prepare/gradient/commit` 响应加 0～120 秒延迟；
    * **强杀 worker1/worker2（SIGKILL）**：容器入口守护自动重启该进程。
-5. 进程退出后整组自动 **paused**；点 **故障后恢复（Resume）** 继续。
+5. 进程退出后整组自动 **paused**；点 **故障后恢复（Resume）** 继续。建组阶段
+   worker 不可达时状态为 **grouping**，恢复 worker 后点 **重试建组**即可——CSV 已在
+   协调者侧持久化，**无需重传**。
 6. **下载已确认权重**：只对应最后已确认轮（`weights_latest.json`）。
+
+## 3a. 中断恢复语义（建组与准备）
+
+* **成套有效（原子 bundle）**：每个 worker 只持有一个原子文件 `task.json`，
+  任务身份、分片、参数/动量、已确认轮次、generation 在一次 temp+fsync+rename 中
+  一起落盘。任何时刻崩溃，磁盘上只有上一整套或下一整套，不存在“新分片配旧参数”的
+  半写组合；启动时校验失败或 JSON 损坏的 bundle 标记为 `bundle_valid=false`，
+  对 `/gradient`、`/commit` 一律 410 拒绝，**半写状态不参与梯度计算**。
+* **建组失败可重试、不丢上传**：上传的 CSV 先在协调者卷上原子落盘，再向两个 worker
+  推分片。任一 worker 不可达 → 状态 `grouping`（网页显示可重试，不返回 5xx）；
+  worker 恢复后调 `POST /api/retry-load` 用持久化任务补发分片。对同一任务的
+  `/load` 幂等，已确认进度原样保留；新任务则整体替换并把轮次归零。
+* **准备失败不卡死、可重试**：`/api/start`（与 `/api/resume` 同一入口）先把状态置
+  `preparing` 并开启严格 +1 的新 generation；两侧 `/prepare` 都成功且健康检查确认
+  同代同轮后才启动训练。任一失败 → 回到 `paused`（HTTP 202，网页可重试），协调者
+  重启时也会把残留的 `preparing/running` 收敛为 `paused`，页面不会永久停在“准备中”。
+* **旧准备请求不得覆盖新代**：worker 的 generation 单调递增，旧 gen 的 `/prepare`
+  返回 409 且不改变当前状态；旧 gen 的轮次消息同样被围栏拒绝。
+* **恢复后数值一致**：`/prepare` 把两侧回滚/对齐到协调者最后已确认轮的同一 w/v，
+  未确认轮重做，已确认轮不重复应用，下一轮起与未中断训练逐位一致。
 
 ## 4. 容错与一致性协议（为什么恢复后数值一致）
 
@@ -60,10 +83,14 @@ docker compose up --build
 ### 4.3 代际围栏（旧组迟到消息不能推进新组）
 每条协议消息都带 `task_id + gen`。每次开始/恢复 `gen` 严格 +1，worker 只服务
 `/prepare` 安装的当前代；旧代或未知任务的消息一律 `409/410` 拒绝，不改变任何状态。
+worker 侧已安装的 generation **单调不减**：迟到的旧代 `/prepare` 同样返回 409，
+无法把新代回滚。
 
 ### 4.4 持久化与权重
-* 所有 JSON 均原子写（临时文件 → fsync → `os.replace` → 目录 fsync），读者只会
-  看到上一完整版本或新版本，不会看到半写文件。
+* worker 的全部持久状态是单个原子 bundle `task.json`（任务身份 + 分片 + 参数/动量 +
+  轮次 + generation），协调者的 `job.json/status.json` 与权重 JSON 同样原子写
+  （临时文件 → fsync → `os.replace` → 目录 fsync），读者只会看到上一完整版本或新版本，
+  不会看到半写文件；worker 启动时清理遗留 `.tmp-*` 并校验 bundle，损坏即拒服。
 * 权重每轮先写不可变文件 `weights_round_XXXX.json`，最后原子切换 `weights_latest.json`；
   保存失败时上一完整轮工件保持不变，下载内容永远只对应已确认轮。
 
@@ -95,7 +122,8 @@ python -m pytest tests/ -q
 * `tests/test_lrmath.py`：分片残差重建梯度与单进程梯度逐位相等、可重复、数值稳定。
 * `tests/test_integration.py`：拉起 3 个真实 uvicorn 进程，覆盖
   干净训练一致、worker 强杀恢复、协调者轮中重启、全集群重启、旧代消息围栏、
-  commit 幂等去重、`/prepare` 回滚、CSV 校验、仅确认轮可下载权重。
+  旧代 `/prepare` 围栏、commit 幂等去重、`/prepare` 回滚、CSV 校验、仅确认轮可下载权重、
+  建组中断免重传恢复、准备中断可重试、损坏 bundle 拒服与修复、grouping 状态拒绝启动。
 
 ## 7. 目录结构
 

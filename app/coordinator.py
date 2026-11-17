@@ -64,6 +64,9 @@ class Ctx:
         self.task: Optional[asyncio.Task] = None
         self.client: Optional[httpx.AsyncClient] = None
         self.worker_live: Dict[str, bool] = {k: False for k in WORKERS}
+        # Serializes start/resume/retry-grouping so two concurrent prepare
+        # requests cannot open competing generations.
+        self.control_lock = asyncio.Lock()
 
 
 CTX = Ctx()
@@ -215,7 +218,13 @@ async def run_training() -> None:
     y = np.asarray(job["y"], dtype=np.float64)
     x_aug = lrmath.augment(x)
     total_rounds = int(job["rounds"])
+    gen = int(st["gen"])
     try:
+        # A half-written / invalid worker bundle must never take part in
+        # gradient computation: verify both sides hold the same fenced,
+        # complete bundle aligned to the confirmed round before the first
+        # gradient is requested.
+        await _assert_both_workers_ready(gen, int(st["confirmed_round"]))
         while st["confirmed_round"] < total_rounds:
             rnd = st["confirmed_round"] + 1
             st["status"] = "running"
@@ -223,7 +232,6 @@ async def run_training() -> None:
             st["last_event"] = f"round {rnd}: requesting shard gradients"
             save_status(st)
 
-            gen = int(st["gen"])
             payload = {"task_id": job["task_id"], "gen": gen, "round": rnd}
             g1, g2 = await asyncio.gather(
                 worker_call("worker1", "/gradient", payload),
@@ -292,8 +300,13 @@ async def run_training() -> None:
         st["last_error"] = f"{type(exc).__name__}: {exc}"
         st["last_event"] = ("group paused: round "
                             f"{st['confirmed_round'] + 1} not confirmed; "
-                            "restart the dead worker and press Resume")
+                            "restart the dead worker and press Resume to retry")
         save_status(st)
+
+
+# Statuses in which no round machine is running and the user may retry the
+# failed step (group building, preparation or an interrupted round).
+RETRYABLE_STATUSES = ("idle", "paused", "grouping", "preparing")
 
 
 def ensure_not_busy() -> None:
@@ -313,14 +326,17 @@ async def lifespan(app: FastAPI):
     CTX.client = httpx.AsyncClient()
     CTX.job = if_exists_read_json(JOB_PATH)
     CTX.status = if_exists_read_json(STATUS_PATH)
-    if CTX.status is not None and CTX.status["status"] == "running":
-        # Coordinator died mid-round: nothing after the last confirmed round
-        # may count. Mark paused; the next resume re-prepares both workers.
+    if CTX.status is not None and CTX.status["status"] in (
+            "running", "preparing"):
+        # Coordinator died mid-round or while preparing: nothing after the
+        # last confirmed round may count, and a half-finished preparation
+        # must not leave the web page stuck on "preparing". Mark paused; the
+        # next resume re-prepares both workers under a fresh generation.
         CTX.status["status"] = "paused"
         CTX.status["running_round"] = None
         CTX.status["last_event"] = (
-            "coordinator restarted while a round was in flight; "
-            "unconfirmed round will be redone")
+            "coordinator restarted while a round/preparation was in flight; "
+            "unconfirmed work will be redone after Resume")
         save_status(CTX.status)
     yield
     if CTX.task:
@@ -341,10 +357,21 @@ async def index() -> HTMLResponse:
 @app.get("/api/status")
 async def status() -> JSONResponse:
     health = await asyncio.gather(*(worker_health(w) for w in WORKERS))
-    out: Dict[str, Any] = {"workers": {h["worker_id"]: h for h in health}}
+    healths = {h["worker_id"]: h for h in health}
+    out: Dict[str, Any] = {"workers": healths}
     if CTX.status:
         out.update(CTX.status)
     out["worker_live"] = CTX.worker_live
+    # Per-worker shard readiness: a worker counts as ready for this task only
+    # when its durable bundle is valid and carries the coordinator's task.
+    task_id = CTX.job["task_id"] if CTX.job else None
+    shard_ready: Dict[str, bool] = {}
+    for wid, h in healths.items():
+        shard_ready[wid] = bool(
+            h.get("alive") and h.get("bundle_valid")
+            and task_id is not None and h.get("task_id") == task_id)
+    out["shard_ready"] = shard_ready
+    out["both_shards_ready"] = all(shard_ready.values())
     out["weights_available"] = exists(LATEST_WEIGHTS)
     return JSONResponse(out)
 
@@ -355,7 +382,10 @@ async def create_job(file: UploadFile = File(...),
     if not (1 <= rounds <= 100):
         raise HTTPException(400, "rounds must be in [1,100]")
     if CTX.status and CTX.status["status"] not in ("completed",):
-        raise HTTPException(409, "a task already exists; reset it first")
+        raise HTTPException(
+            409,
+            "a task already exists; finish/recover it (Resume / Retry group "
+            "building) or reset it before uploading another CSV")
     raw = await file.read()
     x, y = parse_csv(raw)
     n = len(y)
@@ -398,28 +428,120 @@ async def create_job(file: UploadFile = File(...),
     write_weights_artifact(0, zero, zero, status_doc["loss_history"][0]["loss"])
 
     # Push the mutually-exclusive shards to the two independent processes.
-    results = await asyncio.gather(*(
-        worker_call(wid, "/load",
-                    {"task_id": task_id, "worker_id": wid,
-                     "rows": shards[wid]}, tolerate=True)
-        for wid in WORKERS))
-    for wid, res in zip(WORKERS, results):
-        if "_error" in res:
-            st = dict(CTX.status)
-            st["status"] = "paused"
-            st["last_error"] = f"shard load to {wid} failed: {res['_error']}"
-            st["last_event"] = "task created but a worker is unreachable"
-            save_status(st)
-            return JSONResponse(st, status_code=202)
+    pushed, failed = await _push_shards(job, shards)
     st = dict(CTX.status)
+    if failed:
+        # The durable job/status/weights above are intact, so the user never
+        # has to re-upload the CSV: retry group building with /api/retry-load.
+        st["status"] = "grouping"
+        st["last_error"] = ("; ".join(
+            f"shard load to {w} failed: {err}" for w, err in failed.items()))
+        st["last_event"] = (
+            "task durably created but group building is incomplete; "
+            "restart the dead worker and press Retry group building")
+        save_status(st)
+        return JSONResponse(st, status_code=202)
     st["last_event"] = "shards loaded on both workers; press Start"
     save_status(st)
     return JSONResponse(st)
 
 
+async def _push_shards(
+    job: Dict[str, Any], shards: Dict[str, List[Dict[str, Any]]]
+) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, str]]:
+    """Best-effort parallel shard push.
+
+    Retry-safe: a worker that already holds this exact task bundle answers
+    idempotently and keeps its confirmed progress. Returns the per-worker
+    responses and a mapping of failures; a failure never mutates the
+    coordinator's durable confirmed round.
+    """
+    results = await asyncio.gather(*(
+        worker_call(wid, "/load",
+                    {"task_id": job["task_id"], "worker_id": wid,
+                     "rows": shards[wid]}, tolerate=True)
+        for wid in WORKERS))
+    failed: Dict[str, str] = {}
+    ok: Dict[str, Dict[str, Any]] = {}
+    for wid, res in zip(WORKERS, results):
+        if "_error" in res:
+            failed[wid] = res["_error"]
+        else:
+            ok[wid] = res
+    return ok, failed
+
+
+@app.post("/api/retry-load")
+async def retry_load() -> JSONResponse:
+    """Finish an interrupted group build without re-uploading the CSV.
+
+    Re-sends the durable job's shards to whichever worker still lacks a valid
+    bundle. Never starts training and never changes the confirmed round.
+    """
+    async with CTX.control_lock:
+        job, st = require_job()
+        if st["status"] not in ("grouping", "paused", "idle"):
+            raise HTTPException(
+                409, f"cannot retry group building from status {st['status']}")
+        n = int(job["n"])
+        idx1, idx2 = split_indices(n)
+        rows_all = [{"x": job["x"][i], "y": job["y"][i]} for i in range(n)]
+        shards = {
+            "worker1": [rows_all[i] for i in idx1],
+            "worker2": [rows_all[i] for i in idx2],
+        }
+        _, failed = await _push_shards(job, shards)
+        st = dict(st)
+        if failed:
+            st["status"] = "grouping"
+            st["last_error"] = "; ".join(
+                f"shard load to {w} failed: {err}" for w, err in failed.items())
+            st["last_event"] = ("group building still incomplete; fix the "
+                                "worker and retry again")
+            save_status(st)
+            return JSONResponse(st, status_code=202)
+        st["status"] = "paused" if st["confirmed_round"] > 0 else "idle"
+        st["last_error"] = None
+        st["last_event"] = ("group building complete: both workers hold the "
+                            "task shard; press Start/Resume")
+        save_status(st)
+        return JSONResponse(st)
+
+
+async def _assert_both_workers_ready(gen: int, confirmed_round: int) -> None:
+    """Both workers must hold a valid bundle for this task, be fenced into the
+    same generation and be aligned to the same confirmed round before any
+    gradient is computed. A half-written bundle or a mismatched side aborts.
+    """
+    job, _ = require_job()
+    health = await asyncio.gather(*(worker_health(w) for w in WORKERS))
+    problems = []
+    for h in health:
+        wid = h["worker_id"]
+        if not h.get("alive"):
+            problems.append(f"{wid} unreachable ({h.get('error', '?')})")
+            continue
+        if not h.get("bundle_valid"):
+            problems.append(f"{wid} holds no valid task bundle")
+        if h.get("task_id") != job["task_id"]:
+            problems.append(f"{wid} task id mismatch")
+        if h.get("gen") != gen:
+            problems.append(f"{wid} gen {h.get('gen')} != {gen}")
+        if int(h.get("round", -1)) != int(confirmed_round):
+            problems.append(
+                f"{wid} round {h.get('round')} != confirmed {confirmed_round}")
+    if problems:
+        raise RuntimeError("workers not jointly ready: " + "; ".join(problems))
+
+
 async def _prepare_workers(gen: int) -> None:
     """Install a fresh fencing generation and align both workers to the
-    coordinator's last confirmed round (durable rollback/catch-up)."""
+    coordinator's last confirmed round (durable rollback/catch-up).
+
+    Both prepare calls must succeed and echo the same generation/round before
+    the round machine is allowed to start; a single failure leaves the group
+    in a retryable state and never starts training.
+    """
     job, st = require_job()
     payload = {"task_id": job["task_id"], "gen": int(gen),
                "round": int(st["confirmed_round"]),
@@ -431,25 +553,47 @@ async def _prepare_workers(gen: int) -> None:
     for p in (p1, p2):
         if p.get("gen") != gen or p.get("round") != st["confirmed_round"]:
             raise RuntimeError(f"prepare fence/round mismatch: {p}")
+    # Independent re-check via health: the two sides must really carry the
+    # same fenced generation and confirmed round.
+    await _assert_both_workers_ready(int(gen), int(st["confirmed_round"]))
 
 
 @app.post("/api/start")
 async def start() -> JSONResponse:
-    job, st = require_job()
-    ensure_not_busy()
-    if st["status"] not in ("idle", "paused"):
-        raise HTTPException(409, f"cannot start from status {st['status']}")
-    new_gen = int(st["gen"]) + 1  # every (re)start opens a new training group
-    st = dict(st)
-    st["gen"] = new_gen
-    st["status"] = "preparing"
-    st["last_error"] = None
-    st["last_event"] = f"opening training generation {new_gen}"
-    save_status(st)
-    await _prepare_workers(new_gen)
-    CTX.task = asyncio.create_task(run_training())
-    return JSONResponse(save_status({**st, "last_event":
-                                     f"generation {new_gen} prepared; running"}))
+    async with CTX.control_lock:
+        job, st = require_job()
+        if st["status"] == "running":
+            raise HTTPException(409, "a round is currently in progress")
+        if st["status"] == "grouping":
+            raise HTTPException(
+                409, "group building is incomplete; retry it first "
+                     "(no CSV re-upload needed)")
+        if st["status"] not in RETRYABLE_STATUSES:
+            raise HTTPException(409, f"cannot start from status {st['status']}")
+        # A previous interrupted prepare is recoverable: the new request simply
+        # opens the next (larger) generation. Workers fence stale prepares, so
+        # the old in-flight request can never overwrite the new generation.
+        new_gen = int(st["gen"]) + 1  # every (re)start opens a new group
+        st = dict(st)
+        st["gen"] = new_gen
+        st["status"] = "preparing"
+        st["last_error"] = None
+        st["last_event"] = f"opening training generation {new_gen}"
+        save_status(st)
+        try:
+            await _prepare_workers(new_gen)
+        except Exception as exc:  # noqa: BLE001 - prepare must be retryable
+            st["status"] = "paused"
+            st["last_error"] = f"{type(exc).__name__}: {exc}"
+            st["last_event"] = (
+                "preparation failed; the page shows Retry (Resume). The old "
+                "prepare request cannot overwrite the new generation")
+            save_status(st)
+            return JSONResponse(st, status_code=202)
+        CTX.task = asyncio.create_task(run_training())
+        return JSONResponse(save_status({**st, "last_event":
+                                         f"generation {new_gen} prepared; "
+                                         "both sides aligned, running"}))
 
 
 @app.post("/api/resume")
@@ -461,31 +605,34 @@ async def resume() -> JSONResponse:
 
 @app.post("/api/pause")
 async def pause() -> JSONResponse:
-    job, st = require_job()
-    if st["status"] != "running":
-        raise HTTPException(409, "not running")
-    if CTX.task:
-        CTX.task.cancel()
-        CTX.task = None
-    st = dict(st)
-    st["status"] = "paused"
-    st["running_round"] = None
-    st["last_event"] = "paused between rounds; resume redoes nothing confirmed"
-    save_status(st)
-    return JSONResponse(st)
+    async with CTX.control_lock:
+        job, st = require_job()
+        if st["status"] != "running":
+            raise HTTPException(409, "not running")
+        if CTX.task:
+            CTX.task.cancel()
+            CTX.task = None
+        st = dict(st)
+        st["status"] = "paused"
+        st["running_round"] = None
+        st["last_event"] = ("paused between rounds; resume redoes nothing "
+                            "confirmed")
+        save_status(st)
+        return JSONResponse(st)
 
 
 @app.post("/api/reset")
 async def reset() -> JSONResponse:
-    ensure_not_busy()
-    for p in (JOB_PATH, STATUS_PATH):
-        try:
-            os.unlink(p)
-        except FileNotFoundError:
-            pass
-    CTX.job = None
-    CTX.status = None
-    return JSONResponse({"ok": True, "event": "task cleared"})
+    async with CTX.control_lock:
+        ensure_not_busy()
+        for p in (JOB_PATH, STATUS_PATH):
+            try:
+                os.unlink(p)
+            except FileNotFoundError:
+                pass
+        CTX.job = None
+        CTX.status = None
+        return JSONResponse({"ok": True, "event": "task cleared"})
 
 
 @app.post("/api/workers/{worker_id}/delay")
